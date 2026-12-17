@@ -222,6 +222,7 @@ class AwsEventStreamParser:
     - tool_stop: End of tool call
     - usage: Credit consumption information
     - context_usage: Context usage percentage
+    - reasoning: Reasoning summary text streamed while the model thinks (reasoningContentEvent)
     
     Attributes:
         buffer: Buffer for accumulating data
@@ -248,6 +249,8 @@ class AwsEventStreamParser:
         ('{"contextUsagePercentage":', 'context_usage'),
         ('{"stopReason":', 'stop_reason'),
         ('{"stopDetails":', 'stop_reason'),
+        ('{"text":', 'reasoning'),
+        ('{"redactedContent":', 'reasoning'),
     ]
     
     def __init__(self):
@@ -333,6 +336,9 @@ class AwsEventStreamParser:
         elif event_type == 'stop_reason':
             refusal = (data.get('stopDetails') or {}).get('refusal')
             return {"type": "stop_reason", "data": {"stop_reason": data.get('stopReason'), "refusal": refusal}}
+        elif event_type == 'reasoning':
+            text = data.get('text')
+            return {"type": "reasoning", "data": text} if text else None
         
         return None
     

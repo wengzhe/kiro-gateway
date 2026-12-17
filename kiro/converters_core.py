@@ -47,6 +47,7 @@ from kiro.config import (
     CLAUDE_THINKING_DISPLAY,
     EFFORT_SCHEMA_CLAUDE,
     EFFORT_SCHEMA_GPT,
+    GPT_REASONING_SUMMARY,
     NATIVE_EFFORT_ENABLED,
     NATIVE_EFFORT_MODELS,
 )
@@ -1443,7 +1444,10 @@ def build_additional_model_request_fields(
         effort = capability["default"]
 
     if capability["schema"] == EFFORT_SCHEMA_GPT:
-        return {"reasoning": {"effort": effort}}
+        reasoning = {"effort": effort}
+        if GPT_REASONING_SUMMARY:
+            reasoning["summary"] = GPT_REASONING_SUMMARY
+        return {"reasoning": reasoning}
 
     if capability["schema"] == EFFORT_SCHEMA_CLAUDE:
         return {

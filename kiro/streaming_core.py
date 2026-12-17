@@ -311,6 +311,9 @@ async def _process_chunk(
         elif event["type"] == "usage":
             yield KiroEvent(type="usage", usage=event["data"])
         
+        elif event["type"] == "reasoning":
+            yield KiroEvent(type="thinking", thinking_content=event["data"])
+        
         elif event["type"] == "context_usage":
             yield KiroEvent(type="context_usage", context_usage_percentage=event["data"])
         

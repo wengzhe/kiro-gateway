@@ -676,6 +676,22 @@ class TestProcessChunk:
         assert thinking_events[0].thinking_content == "Let me think"
         print("✓ Thinking content yielded correctly")
 
+    @pytest.mark.asyncio
+    async def test_reasoning_event_becomes_thinking(self, mock_parser):
+        """
+        What it does: Processes a native reasoning summary event without the fake-reasoning parser.
+        Goal: Kiro's reasoning summary reaches clients as thinking, counted as output.
+        """
+        mock_parser.feed.return_value = [{"type": "reasoning", "data": "Weighing the options"}]
+
+        events = []
+        async for event in _process_chunk(mock_parser, b'chunk', None):
+            events.append(event)
+
+        assert len(events) == 1
+        assert events[0].type == "thinking"
+        assert events[0].thinking_content == "Weighing the options"
+
 
 # ==================================================================================================
 # Tests for collect_stream_to_result()

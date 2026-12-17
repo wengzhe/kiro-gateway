@@ -396,6 +396,13 @@ NATIVE_EFFORT_ENABLED: bool = os.getenv("NATIVE_EFFORT", "true").lower() in ("1"
 # suppressed ("omitted"). Kiro's own declared enum is ["summarized", "omitted"].
 CLAUDE_THINKING_DISPLAY: str = os.getenv("CLAUDE_THINKING_DISPLAY", "summarized")
 
+# For GPT models, the reasoning summary Kiro streams while the model thinks. Without
+# it Kiro sends nothing until thinking ends, and a request thinking for more than
+# about 126s is closed upstream before its first byte (measured 2026-12-17:
+# high/xhigh on large prompts). With "auto" the summary arrives within seconds and
+# keeps the connection alive. Empty disables it.
+GPT_REASONING_SUMMARY: str = os.getenv("GPT_REASONING_SUMMARY", "auto")
+
 # ==================================================================================================
 # Session Continuation (agentContinuationId / agentTaskType)
 # ==================================================================================================

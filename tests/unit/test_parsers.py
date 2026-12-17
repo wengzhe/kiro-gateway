@@ -1382,3 +1382,33 @@ class TestAwsEventStreamParserStopReason:
         assert events[0]["type"] == "stop_reason"
         assert events[0]["data"]["stop_reason"] == "CONTENT_FILTERED"
         assert events[0]["data"]["refusal"]["category"] == "CYBER"
+
+
+class TestAwsEventStreamParserReasoning:
+    """Tests for reasoningContentEvent, which Kiro streams for GPT with reasoning.summary."""
+
+    def test_parses_reasoning_summary_text(self, aws_event_parser):
+        """
+        What it does: Parses reasoning summary frames as Kiro sends them, interleaved with content.
+        Goal: each summary piece becomes a reasoning event and the answer text is still parsed.
+        """
+        chunk = (b'{"text":"**Evaluating** the lease"}'
+                 b'{"text":" behavior"}'
+                 b'{"content":"Answer"}')
+        events = aws_event_parser.feed(chunk)
+        print(f"Result: {events}")
+        assert events == [
+            {"type": "reasoning", "data": "**Evaluating** the lease"},
+            {"type": "reasoning", "data": " behavior"},
+            {"type": "content", "data": "Answer"},
+        ]
+
+    def test_skips_redacted_reasoning(self, aws_event_parser):
+        """
+        What it does: Parses the encrypted reasoning frame Kiro sends at the end of thinking.
+        Goal: it is consumed without producing output, and the frames after it still parse.
+        """
+        chunk = b'{"redactedContent":"LktUUn5+ZXlKbGJt"}{"stopReason":"END_TURN"}'
+        events = aws_event_parser.feed(chunk)
+        print(f"Result: {events}")
+        assert events == [{"type": "stop_reason", "data": {"stop_reason": "END_TURN", "refusal": None}}]

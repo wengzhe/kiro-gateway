@@ -36,6 +36,7 @@ from kiro.converters_core import (
     convert_tool_results_to_kiro_format,
     tool_calls_to_text,
     tool_results_to_text,
+    build_additional_model_request_fields,
     UnifiedMessage,
     UnifiedTool,
     ThinkingConfig,
@@ -6476,3 +6477,37 @@ class TestBuildKiroPayloadWithThinkingConfig:
         print(f"Checking for <max_thinking_length>7000</max_thinking_length> in content...")
         assert "<max_thinking_length>7000</max_thinking_length>" in content
         assert "<thinking_mode>enabled</thinking_mode>" in content
+
+class TestBuildAdditionalModelRequestFields:
+    """Tests for the native effort fields sent as Kiro's additionalModelRequestFields."""
+
+    def test_gpt_requests_reasoning_summary(self, monkeypatch):
+        """
+        What it does: Builds the fields for a GPT model with the summary setting on.
+        Goal: Kiro streams the reasoning summary, so a long think doesn't hit its silence limit.
+        """
+        monkeypatch.setattr("kiro.converters_core.GPT_REASONING_SUMMARY", "auto")
+        fields = build_additional_model_request_fields("gpt-5.6-sol", "xhigh")
+        assert fields == {"reasoning": {"effort": "xhigh", "summary": "auto"}}
+
+    def test_gpt_summary_can_be_disabled(self, monkeypatch):
+        """
+        What it does: Builds the fields for a GPT model with the summary setting empty.
+        Goal: only the effort is sent, as before the summary was added.
+        """
+        monkeypatch.setattr("kiro.converters_core.GPT_REASONING_SUMMARY", "")
+        fields = build_additional_model_request_fields("gpt-5.6-sol", "high")
+        assert fields == {"reasoning": {"effort": "high"}}
+
+    def test_claude_fields_have_no_reasoning_summary(self, monkeypatch):
+        """
+        What it does: Builds the fields for a Claude model with the GPT summary setting on.
+        Goal: Claude keeps its own thinking.display and gets no GPT-only field.
+        """
+        monkeypatch.setattr("kiro.converters_core.GPT_REASONING_SUMMARY", "auto")
+        monkeypatch.setattr("kiro.converters_core.CLAUDE_THINKING_DISPLAY", "summarized")
+        fields = build_additional_model_request_fields("claude-opus-5.5", "max")
+        assert fields == {
+            "thinking": {"type": "adaptive", "display": "summarized"},
+            "output_config": {"effort": "max"},
+        }
