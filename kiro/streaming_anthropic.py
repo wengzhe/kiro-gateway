@@ -50,6 +50,7 @@ from kiro.streaming_core import (
 )
 from kiro.tokenizer import count_tokens, estimate_request_tokens
 from kiro.parsers import parse_bracket_tool_calls, deduplicate_tool_calls
+from kiro.tool_calls import InvokeSniffer, offered_tools, restore_tool_names, take_back_invoke_calls
 from kiro.config import FIRST_TOKEN_TIMEOUT, FIRST_TOKEN_MAX_RETRIES, FAKE_REASONING_HANDLING
 
 if TYPE_CHECKING:
@@ -204,6 +205,8 @@ async def stream_kiro_to_anthropic(
     
     refusal: Optional[Dict[str, Any]] = None
     output_cut = False
+    offered = offered_tools(request_tools)
+    sniffer = InvokeSniffer(offered)
     
     try:
         # Send message_start event
@@ -228,6 +231,11 @@ async def stream_kiro_to_anthropic(
             if event.type == "content":
                 content = event.content or ""
                 full_content += content
+                
+                # Text that may be a leaked <invoke> call is held until it is known
+                content = sniffer.feed(content)
+                if not content:
+                    continue
                 
                 # Close thinking block if it was open and we're now getting regular content
                 if thinking_block_started and thinking_block_index is not None:
@@ -349,6 +357,7 @@ async def stream_kiro_to_anthropic(
                 tool = event.tool_use
                 tool_id = tool.get("id") or f"toolu_{uuid.uuid4().hex[:24]}"
                 tool_name = tool.get("function", {}).get("name", "") or tool.get("name", "")
+                tool_name = offered[tool_name][0] if tool_name in offered else tool_name
                 tool_input = tool.get("function", {}).get("arguments", {}) or tool.get("input", {})
                 
                 # ==============================================================================
@@ -532,11 +541,27 @@ async def stream_kiro_to_anthropic(
             elif event.type == "output_cut":
                 output_cut = True
         
+        held_text = sniffer.finish()
+        if held_text:
+            if not text_block_started:
+                if thinking_block_started and thinking_block_index is not None:
+                    yield format_sse_event("content_block_stop", {"type": "content_block_stop", "index": thinking_block_index})
+                    thinking_block_started = False
+                    current_block_index += 1
+                text_block_index = current_block_index
+                yield format_sse_event("content_block_start", {
+                    "type": "content_block_start", "index": text_block_index, "content_block": {"type": "text", "text": ""}
+                })
+                text_block_started = True
+            yield format_sse_event("content_block_delta", {
+                "type": "content_block_delta", "index": text_block_index, "delta": {"type": "text_delta", "text": held_text}
+            })
+        
         # Track completion signals for truncation detection
         stream_completed_normally = context_usage_percentage is not None
         
-        # Check for bracket-style tool calls in full content
-        bracket_tool_calls = parse_bracket_tool_calls(full_content)
+        # Check for bracket-style tool calls in full content, and calls the model wrote as <invoke> text
+        bracket_tool_calls = parse_bracket_tool_calls(full_content) + sniffer.calls
         if bracket_tool_calls:
             # Close thinking block if open
             if thinking_block_started and thinking_block_index is not None:
@@ -556,7 +581,7 @@ async def stream_kiro_to_anthropic(
                 text_block_started = False
                 current_block_index += 1
             
-            for tc in bracket_tool_calls:
+            for tc in restore_tool_names(bracket_tool_calls, offered):
                 tool_id = tc.get("id") or f"toolu_{uuid.uuid4().hex[:24]}"
                 tool_name = tc.get("function", {}).get("name", "")
                 tool_input = tc.get("function", {}).get("arguments", {})
@@ -795,6 +820,9 @@ async def collect_anthropic_response(
     # Collect stream result
     result = await collect_stream_to_result(response)
     upstream_cache_usage = _extract_cache_usage_fields(result.usage)
+    offered = offered_tools(request_tools)
+    visible_content, invoke_calls = take_back_invoke_calls(result.content, offered)
+    tool_calls = restore_tool_names(result.tool_calls + invoke_calls, offered)
     
     # Build content blocks
     content_blocks = []
@@ -809,7 +837,7 @@ async def collect_anthropic_response(
     
     # Add text block if there's content
     # For include_as_text mode, prepend thinking content to regular content
-    text_content = result.content
+    text_content = visible_content
     if result.thinking_content and FAKE_REASONING_HANDLING == "include_as_text":
         text_content = result.thinking_content + text_content
     if result.refusal is not None:
@@ -823,7 +851,7 @@ async def collect_anthropic_response(
         })
     
     # Add tool use blocks
-    for tc in result.tool_calls:
+    for tc in tool_calls:
         tool_id = tc.get("id") or f"toolu_{uuid.uuid4().hex[:24]}"
         tool_name = tc.get("function", {}).get("name", "") or tc.get("name", "")
         tool_input = tc.get("function", {}).get("arguments", {}) or tc.get("input", {})
@@ -858,7 +886,7 @@ async def collect_anthropic_response(
     content_was_truncated = (
         not stream_completed_normally and
         len(result.content) > 0 and
-        not result.tool_calls  # Don't confuse with tool call truncation
+        not tool_calls  # Don't confuse with tool call truncation
     )
     
     if content_was_truncated:
@@ -874,7 +902,7 @@ async def collect_anthropic_response(
         stop_reason = "refusal"
     elif content_was_truncated or result.output_cut:
         stop_reason = "max_tokens"
-    elif result.tool_calls:
+    elif tool_calls:
         stop_reason = "tool_use"
     else:
         stop_reason = "end_turn"
@@ -882,7 +910,7 @@ async def collect_anthropic_response(
     logger.debug(
         f"[Anthropic Non-Streaming] Completed: "
         f"input_tokens={input_tokens}, output_tokens={output_tokens}, "
-        f"tool_calls={len(result.tool_calls)}, stop_reason={stop_reason}"
+        f"tool_calls={len(tool_calls)}, stop_reason={stop_reason}"
     )
     
     usage_payload: Dict[str, Any] = {

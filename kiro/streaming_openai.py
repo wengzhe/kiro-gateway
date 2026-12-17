@@ -37,6 +37,7 @@ from fastapi import HTTPException
 from loguru import logger
 
 from kiro.parsers import parse_bracket_tool_calls, deduplicate_tool_calls
+from kiro.tool_calls import InvokeSniffer, offered_tools, restore_tool_names
 from kiro.utils import generate_completion_id
 from kiro.config import (
     FIRST_TOKEN_TIMEOUT,
@@ -128,6 +129,8 @@ async def stream_kiro_to_openai_internal(
     tool_calls_from_stream = []
     refusal: Optional[dict] = None
     output_cut = False
+    offered = offered_tools(request_tools)
+    sniffer = InvokeSniffer(offered)
     
     try:
         # Use streaming_core.parse_kiro_stream for unified event parsing
@@ -137,8 +140,13 @@ async def stream_kiro_to_openai_internal(
                 # Accumulate content for bracket tool call detection
                 full_content += event.content
                 
+                # Text that may be a leaked <invoke> call is held until it is known
+                forwarded = sniffer.feed(event.content)
+                if not forwarded:
+                    continue
+                
                 # Format as OpenAI chunk
-                delta = {"content": event.content}
+                delta = {"content": forwarded}
                 if first_chunk:
                     delta["role"] = "assistant"
                     first_chunk = False
@@ -277,6 +285,23 @@ async def stream_kiro_to_openai_internal(
             elif event.type == "output_cut":
                 output_cut = True
         
+        # Text held back as a possible leaked <invoke> call: forward the rest, keep its calls
+        held_text = sniffer.finish()
+        if held_text:
+            delta = {"content": held_text}
+            if first_chunk:
+                delta["role"] = "assistant"
+                first_chunk = False
+            held_chunk = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created_time,
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}]
+            }
+            yield f"data: {json.dumps(held_chunk, ensure_ascii=False)}\n\n"
+        invoke_calls = sniffer.calls
+        
         # Track completion signals for truncation detection
         received_usage = metering_data is not None
         received_context_usage = context_usage_percentage is not None
@@ -286,6 +311,9 @@ async def stream_kiro_to_openai_internal(
         bracket_tool_calls = parse_bracket_tool_calls(full_content)
         all_tool_calls = tool_calls_from_stream + bracket_tool_calls
         all_tool_calls = deduplicate_tool_calls(all_tool_calls)
+        if invoke_calls:
+            all_tool_calls = all_tool_calls + invoke_calls
+        all_tool_calls = restore_tool_names(all_tool_calls, offered)
         
         # Detect content truncation (missing completion signals)
         content_was_truncated = (

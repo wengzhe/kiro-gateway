@@ -52,6 +52,7 @@ from kiro.config import (
     NATIVE_EFFORT_MODELS,
 )
 from kiro.payload_guards import check_payload_size, trim_payload_to_limit
+from kiro.tool_calls import kiro_tool_name
 
 
 # ==================================================================================================
@@ -473,6 +474,15 @@ def sanitize_json_schema(schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         if key == "additionalProperties":
             continue
         
+        # Kiro validates tool schemas as JSON Schema Draft 07: drop Draft 2020-12's
+        # $schema and numeric exclusive bounds, and bounds past 32 bits
+        if key == "$schema":
+            continue
+        if key in ("exclusiveMinimum", "exclusiveMaximum") and isinstance(value, (int, float)) and not isinstance(value, bool):
+            continue
+        if key in ("minimum", "maximum") and isinstance(value, (int, float)) and not -_INT32 <= value < _INT32:
+            continue
+        
         # Recursively process nested objects
         if key == "properties" and isinstance(value, dict):
             result[key] = {
@@ -490,6 +500,39 @@ def sanitize_json_schema(schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         else:
             result[key] = value
     
+    return result
+
+
+_INT32 = 2 ** 31
+
+
+def object_root_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    A tool's input schema with the root Kiro requires: type "object", no root union.
+
+    Kiro answers REQUEST_BODY_INVALID to a root with no type (or {}), and
+    TOOL_SCHEMA_INVALID to oneOf/anyOf/allOf at the root. A root union is dropped;
+    when the root has no properties of its own, its first object branch's are kept.
+    """
+    result = dict(schema)
+    for union in ("oneOf", "anyOf", "allOf"):
+        branches = result.pop(union, None)
+        if "properties" in result or not isinstance(branches, list):
+            continue
+        branch = next(
+            (b for b in branches if isinstance(b, dict) and isinstance(b.get("properties"), dict)
+             and b.get("type", "object") == "object"),
+            None,
+        )
+        if branch:
+            for field_name in ("properties", "required", "description"):
+                if field_name in branch and field_name not in result:
+                    result[field_name] = branch[field_name]
+    root_type = result.get("type")
+    if root_type is None or (isinstance(root_type, list) and set(root_type) <= {"object", "null"}):
+        result["type"] = "object"
+    if result.get("type") == "object" and "properties" not in result:
+        result["properties"] = {}
     return result
 
 
@@ -564,48 +607,6 @@ def process_tools_with_long_descriptions(
     return processed_tools if processed_tools else None, tool_documentation
 
 
-def validate_tool_names(tools: Optional[List[UnifiedTool]]) -> None:
-    """
-    Validates tool names against Kiro API 64-character limit.
-    
-    Logs WARNING for each problematic tool and raises ValueError
-    with complete list of violations.
-    
-    Args:
-        tools: List of tools to validate
-    
-    Raises:
-        ValueError: If any tool name exceeds 64 characters
-    
-    Example:
-        >>> validate_tool_names([UnifiedTool(name="short_name", description="test")])
-        # No error
-        >>> validate_tool_names([UnifiedTool(name="a" * 70, description="test")])
-        # Raises ValueError with detailed message
-    """
-    if not tools:
-        return
-    
-    problematic_tools = []
-    for tool in tools:
-        if len(tool.name) > 64:
-            problematic_tools.append((tool.name, len(tool.name)))
-    
-    if problematic_tools:
-        # Build detailed error message for client (no logging here - routes will log)
-        tool_list = "\n".join([
-            f"  - '{name}' ({length} characters)"
-            for name, length in problematic_tools
-        ])
-        
-        raise ValueError(
-            f"Tool name(s) exceed Kiro API limit of 64 characters:\n"
-            f"{tool_list}\n\n"
-            f"Solution: Use shorter tool names (max 64 characters).\n"
-            f"Example: 'get_user_data' instead of 'get_authenticated_user_profile_data_with_extended_information_about_it'"
-        )
-
-
 def convert_tools_to_kiro_format(tools: Optional[List[UnifiedTool]]) -> List[Dict[str, Any]]:
     """
     Converts unified tools to Kiro API format.
@@ -622,7 +623,7 @@ def convert_tools_to_kiro_format(tools: Optional[List[UnifiedTool]]) -> List[Dic
     kiro_tools = []
     for tool in tools:
         # Sanitize parameters from fields that Kiro API doesn't accept
-        sanitized_params = sanitize_json_schema(tool.input_schema)
+        sanitized_params = object_root_schema(sanitize_json_schema(tool.input_schema))
         
         # Kiro API requires non-empty description
         description = tool.description
@@ -632,7 +633,7 @@ def convert_tools_to_kiro_format(tools: Optional[List[UnifiedTool]]) -> List[Dic
         
         kiro_tools.append({
             "toolSpecification": {
-                "name": tool.name,
+                "name": kiro_tool_name(tool.name),
                 "description": description,
                 "inputSchema": {"json": sanitized_params}
             }
@@ -715,6 +716,15 @@ def convert_images_to_kiro_format(images: Optional[List[Dict[str, Any]]]) -> Lis
 # Tool Results and Tool Uses Extraction
 # ==================================================================================================
 
+# A tool's output is cut at this many characters, as Kiro's own agent cuts it
+TOOL_RESULT_LIMIT = 250_000
+
+
+def cap_tool_result(text: str) -> str:
+    if len(text) <= TOOL_RESULT_LIMIT:
+        return text
+    return text[:TOOL_RESULT_LIMIT] + "\n… (cut)"
+
 def convert_tool_results_to_kiro_format(tool_results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Converts unified tool results to Kiro API format.
@@ -741,7 +751,7 @@ def convert_tool_results_to_kiro_format(tool_results: List[Dict[str, Any]]) -> L
             content_text = "(empty result)"
         
         kiro_results.append({
-            "content": [{"text": content_text}],
+            "content": [{"text": cap_tool_result(content_text)}],
             "status": "success",
             "toolUseId": tr.get("tool_use_id", "")
         })
@@ -768,7 +778,7 @@ def extract_tool_results_from_content(content: Any) -> List[Dict[str, Any]]:
         for item in content:
             if isinstance(item, dict) and item.get("type") == "tool_result":
                 tool_results.append({
-                    "content": [{"text": extract_text_content(item.get("content", "")) or "(empty result)"}],
+                    "content": [{"text": cap_tool_result(extract_text_content(item.get("content", "")) or "(empty result)")}],
                     "status": "success",
                     "toolUseId": item.get("tool_use_id", "")
                 })
@@ -808,7 +818,7 @@ def extract_tool_uses_from_message(
                 else:
                     input_data = arguments if arguments else {}
                 tool_uses.append({
-                    "name": func.get("name", ""),
+                    "name": kiro_tool_name(func.get("name", "")),
                     "input": input_data,
                     "toolUseId": tc.get("id", "")
                 })
@@ -818,7 +828,7 @@ def extract_tool_uses_from_message(
         for item in content:
             if isinstance(item, dict) and item.get("type") == "tool_use":
                 tool_uses.append({
-                    "name": item.get("name", ""),
+                    "name": kiro_tool_name(item.get("name", "")),
                     "input": item.get("input", {}),
                     "toolUseId": item.get("id", "")
                 })
@@ -1492,9 +1502,6 @@ def build_kiro_payload(
     """
     # Process tools with long descriptions
     processed_tools, tool_documentation = process_tools_with_long_descriptions(tools)
-    
-    # Validate tool names against Kiro API 64-character limit
-    validate_tool_names(processed_tools)
     
     # Add tool documentation to system prompt if present
     full_system_prompt = system_prompt
