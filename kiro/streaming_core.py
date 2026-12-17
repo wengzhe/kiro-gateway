@@ -102,6 +102,7 @@ class StreamResult:
         usage: Usage information
         context_usage_percentage: Context usage percentage from Kiro API
         refusal: Set when Kiro's content filter stopped the response
+        output_cut: Kiro stopped the reply at its output limit
     """
     content: str = ""
     thinking_content: str = ""
@@ -109,6 +110,7 @@ class StreamResult:
     usage: Optional[Dict[str, Any]] = None
     context_usage_percentage: Optional[float] = None
     refusal: Optional[Dict[str, Any]] = None
+    output_cut: bool = False
 
 
 class FirstTokenTimeoutError(Exception):
@@ -116,7 +118,23 @@ class FirstTokenTimeoutError(Exception):
     pass
 
 
+class KiroStreamError(Exception):
+    pass
+
+
 KIRO_CONTENT_FILTERED = "CONTENT_FILTERED"
+KIRO_OUTPUT_CUT_STOPS = frozenset({"MAX_TOKENS"})
+KIRO_CONTEXT_WINDOW_EXCEEDED = "MODEL_CONTEXT_WINDOW_EXCEEDED"
+CONTEXT_LIMIT_MESSAGE = "Model context limit reached. Conversation size exceeds model capacity."
+
+
+def stream_error_message(error: Dict[str, Any]) -> str:
+    # "rate limited" is what clients' fallback logic looks for in a throttle's words
+    kind = error.get("kind") or "error"
+    message = error.get("message") or kind
+    reason = error.get("reason")
+    text = f"{kind}: {message}" + (f" (reason: {reason})" if reason else "")
+    return f"rate limited: {text}" if "throttl" in kind.lower() else text
 
 
 def refusal_notice(refusal: Dict[str, Any]) -> str:
@@ -253,6 +271,9 @@ async def parse_kiro_stream(
     except GeneratorExit:
         logger.debug("Client disconnected (GeneratorExit)")
         raise
+    except KiroStreamError as e:
+        logger.warning(f"Kiro reported an error in the stream: {e}")
+        raise
     except Exception as e:
         error_type = type(e).__name__
         error_msg = str(e) if str(e) else "(empty message)"
@@ -327,6 +348,19 @@ async def _process_chunk(
                     timings.refusal_category = refusal.get("category") or "unknown"
             if stop_reason == KIRO_CONTENT_FILTERED or refusal:
                 yield KiroEvent(type="refusal", refusal=refusal or {})
+            elif stop_reason in KIRO_OUTPUT_CUT_STOPS:
+                yield KiroEvent(type="output_cut")
+            elif stop_reason == KIRO_CONTEXT_WINDOW_EXCEEDED:
+                # Stopped before a word: the conversation doesn't fit. After some of the reply: cut short.
+                if timings is None or timings.output_events == 0:
+                    raise KiroStreamError(CONTEXT_LIMIT_MESSAGE)
+                yield KiroEvent(type="output_cut")
+        
+        elif event["type"] == "output_cut":
+            yield KiroEvent(type="output_cut")
+        
+        elif event["type"] == "stream_error":
+            raise KiroStreamError(stream_error_message(event["data"]))
 
 
 # ==================================================================================================
@@ -370,6 +404,8 @@ async def collect_stream_to_result(
             result.context_usage_percentage = event.context_usage_percentage
         elif event.type == "refusal":
             result.refusal = event.refusal or {}
+        elif event.type == "output_cut":
+            result.output_cut = True
     
     # Check for bracket-style tool calls in full content
     bracket_tool_calls = parse_bracket_tool_calls(full_content_for_bracket_tools)

@@ -517,7 +517,7 @@ class TestKiroHttpClientExponentialBackoff:
     async def test_backoff_delay_increases_exponentially(self, mock_auth_manager_for_http):
         """
         What it does: Verifies exponential delay increase.
-        Purpose: Ensure delay = BASE_RETRY_DELAY * (2 ** attempt).
+        Purpose: Ensure each retry waits about twice as long as the one before.
         """
         print("Setup: Creating KiroHttpClient...")
         http_client = KiroHttpClient(mock_auth_manager_for_http)
@@ -555,8 +555,9 @@ class TestKiroHttpClientExponentialBackoff:
         print(f"Verification: Delays increase exponentially...")
         print(f"Delays: {sleep_delays}")
         assert len(sleep_delays) == 2
-        assert sleep_delays[0] == BASE_RETRY_DELAY * (2 ** 0)  # 1.0
-        assert sleep_delays[1] == BASE_RETRY_DELAY * (2 ** 1)  # 2.0
+        # Kiro IDE's backoff: base 1s doubling, 20% jitter either way
+        assert 0.8 <= sleep_delays[0] <= 1.2
+        assert 1.6 <= sleep_delays[1] <= 2.4
 
 
 class TestKiroHttpClientStreamingTimeout:
@@ -1339,3 +1340,119 @@ class TestKiroHttpClientOperationHeaders:
         headers = mock_client.request.call_args.kwargs["headers"]
         assert headers["x-amz-target"] == expect_target
         assert headers["Authorization"] == "Bearer test_access_token"
+
+
+class TestKiroHttpClientRefusalHandling:
+    """Tests that 403/429/5xx are retried or returned according to what Kiro said."""
+
+    @staticmethod
+    def _response(status: int, text: str = "", headers: dict = None) -> Mock:
+        response = Mock(status_code=status, text=text, headers=headers or {})
+        response.aread = AsyncMock()
+        return response
+
+    @pytest.mark.asyncio
+    async def test_account_rate_limit_429_returned_without_waiting(self, mock_auth_manager_for_http):
+        """
+        What it does: Sends a 429 that names the account's credit rate.
+        Goal: it goes back at once for another account, without a retry on this one.
+        """
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        refused = self._response(429, json.dumps({"message": "slow down", "reason": "CREDIT_CONSUMPTION_RATE_EXCEEDED"}))
+        mock_client = AsyncMock()
+        mock_client.request = AsyncMock(return_value=refused)
+        with patch.object(http_client, "_get_client", return_value=mock_client), \
+             patch("kiro.http_client.get_kiro_headers", return_value={}), \
+             patch("kiro.http_client.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            response = await http_client.request_with_retry("POST", "https://h/", {"a": 1})
+        assert response.status_code == 429
+        mock_client.request.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_throttle_waits_as_long_as_kiro_says(self, mock_auth_manager_for_http):
+        """
+        What it does: Sends a throttle with Kiro's own retry-after header, then success.
+        Goal: the wait is the one Kiro said, not the default backoff.
+        """
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        throttled = self._response(
+            429,
+            json.dumps({"message": "Too many requests", "reason": "USER_REQUEST_RATE_EXCEEDED"}),
+            {"x-amzn-kiro-ratelimit-retry-after": "3000"},
+        )
+        mock_client = AsyncMock()
+        mock_client.request = AsyncMock(side_effect=[throttled, self._response(200)])
+        with patch.object(http_client, "_get_client", return_value=mock_client), \
+             patch("kiro.http_client.get_kiro_headers", return_value={}), \
+             patch("kiro.http_client.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            response = await http_client.request_with_retry("POST", "https://h/", {"a": 1})
+        assert response.status_code == 200
+        mock_sleep.assert_called_once_with(3.0)
+
+    @pytest.mark.asyncio
+    async def test_wait_longer_than_cap_is_returned(self, mock_auth_manager_for_http):
+        """
+        What it does: Sends a throttle asking for a 60s wait.
+        Goal: the request isn't held that long; the 429 goes back to the caller.
+        """
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        throttled = self._response(429, json.dumps({"message": "x", "retryAfterMilliseconds": 60000}))
+        mock_client = AsyncMock()
+        mock_client.request = AsyncMock(return_value=throttled)
+        with patch.object(http_client, "_get_client", return_value=mock_client), \
+             patch("kiro.http_client.get_kiro_headers", return_value={}), \
+             patch("kiro.http_client.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            response = await http_client.request_with_retry("POST", "https://h/", {"a": 1})
+        assert response.status_code == 429
+        mock_sleep.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_client_invalid_5xx_not_retried(self, mock_auth_manager_for_http):
+        """
+        What it does: Sends a 500 whose reason says the request itself is invalid.
+        Goal: it is returned at once; sending it again would fail the same way.
+        """
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        invalid = self._response(500, json.dumps({"message": "bad tool result", "reason": "TOOL_USE_RESULT_MISMATCH"}))
+        mock_client = AsyncMock()
+        mock_client.request = AsyncMock(return_value=invalid)
+        with patch.object(http_client, "_get_client", return_value=mock_client), \
+             patch("kiro.http_client.get_kiro_headers", return_value={}), \
+             patch("kiro.http_client.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            response = await http_client.request_with_retry("POST", "https://h/", {"a": 1})
+        assert response.status_code == 500
+        mock_client.request.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_suspended_403_not_refreshed(self, mock_auth_manager_for_http):
+        """
+        What it does: Sends a 403 for a suspended account.
+        Goal: no token refresh and no retry; a new token gets the same answer.
+        """
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        suspended = self._response(403, json.dumps({"message": "Account suspended", "reason": "TEMPORARILY_SUSPENDED"}))
+        mock_client = AsyncMock()
+        mock_client.request = AsyncMock(return_value=suspended)
+        with patch.object(http_client, "_get_client", return_value=mock_client), \
+             patch("kiro.http_client.get_kiro_headers", return_value={}):
+            response = await http_client.request_with_retry("POST", "https://h/", {"a": 1})
+        assert response.status_code == 403
+        mock_auth_manager_for_http.force_refresh.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_attempt_number_counts_up_on_retries(self, mock_auth_manager_for_http):
+        """
+        What it does: Retries a brief 500, then succeeds.
+        Goal: each try names its attempt number in the headers, as the AWS SDK does.
+        """
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        brief = self._response(500, json.dumps({"message": "high load", "reason": "MODEL_TEMPORARILY_UNAVAILABLE"}))
+        mock_client = AsyncMock()
+        mock_client.request = AsyncMock(side_effect=[brief, self._response(200)])
+        with patch.object(http_client, "_get_client", return_value=mock_client), \
+             patch("kiro.http_client.get_kiro_headers", return_value={}) as mock_headers, \
+             patch("kiro.http_client.asyncio.sleep", new_callable=AsyncMock):
+            await http_client.request_with_retry("POST", "https://h/", {"a": 1})
+        assert [c.kwargs["attempt"] for c in mock_headers.call_args_list] == [1, 2]

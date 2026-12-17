@@ -64,6 +64,7 @@ def get_kiro_headers(
     auth_manager: "KiroAuthManager",
     token: str,
     operation: KiroOperation = KiroOperation.GENERATE_ASSISTANT_RESPONSE,
+    attempt: int = 1,
 ) -> dict:
     """
     Builds headers for Kiro API requests.
@@ -79,6 +80,7 @@ def get_kiro_headers(
         auth_manager: Authentication manager (provides fingerprint and client profile)
         token: Access token for authorization
         operation: Kiro operation the request is for (default: GenerateAssistantResponse)
+        attempt: 1-based try of this call (amz-sdk-request)
     
     Returns:
         Dictionary with headers for HTTP request
@@ -90,6 +92,7 @@ def get_kiro_headers(
         auth_manager.fingerprint,
         operation,
         is_sso_oidc=auth_manager.auth_type == AuthType.AWS_SSO_OIDC,
+        attempt=attempt,
     )
 
 

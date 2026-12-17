@@ -32,7 +32,7 @@ with connection pooling for better resource management.
 
 import asyncio
 import json
-from typing import Optional
+from typing import Mapping, Optional
 
 import httpx
 from fastapi import HTTPException
@@ -43,6 +43,14 @@ from kiro.auth import KiroAuthManager
 from kiro.client_profiles import KiroOperation
 from kiro.utils import get_kiro_headers
 from kiro.network_errors import classify_network_error, get_short_error_message, NetworkErrorInfo
+from kiro.kiro_refusals import (
+    BACKOFF_MAX_SECONDS,
+    backoff_seconds,
+    is_brief_server_error,
+    is_suspended,
+    is_throttle,
+    said_wait_seconds,
+)
 
 
 class KiroHttpClient:
@@ -100,10 +108,22 @@ class KiroHttpClient:
         try:
             if stream:
                 await response.aread()
-            return response.text or ""
+            text = response.text
+            return text if isinstance(text, str) else ""
         except Exception as e:
             logger.debug(f"Could not read error body: {e}")
             return ""
+
+    @staticmethod
+    def _retry_delay(response: httpx.Response, body: str, attempt: int) -> Optional[float]:
+        """
+        Seconds to wait before trying again, or None when Kiro asked for longer than
+        BACKOFF_MAX_SECONDS (holding the request that long is worse than returning it).
+        """
+        said = said_wait_seconds(response.headers if isinstance(response.headers, Mapping) else {}, body)
+        if said is not None:
+            return said if said <= BACKOFF_MAX_SECONDS else None
+        return backoff_seconds(attempt)
 
     async def _get_client(self, stream: bool = False) -> httpx.AsyncClient:
         """
@@ -226,7 +246,7 @@ class KiroHttpClient:
             try:
                 # Get current token
                 token = await self.auth_manager.get_access_token()
-                headers = get_kiro_headers(self.auth_manager, token, operation)
+                headers = get_kiro_headers(self.auth_manager, token, operation, attempt=attempt + 1)
                 
                 # Build request kwargs based on parameters
                 request_kwargs = {"headers": headers}
@@ -251,8 +271,12 @@ class KiroHttpClient:
                 if response.status_code == 200:
                     return response
                 
-                # 403 - token expired, refresh and retry
+                # 403 - token expired, refresh and retry (a suspended account stays suspended)
                 if response.status_code == 403:
+                    body = await self._read_error_body(response, stream)
+                    if is_suspended(body):
+                        logger.warning(f"Received 403 for a suspended account: {body[:200]}")
+                        return response
                     logger.warning(f"Received 403, refreshing token (attempt {attempt + 1}/{MAX_RETRIES})")
                     await self.auth_manager.force_refresh()
                     continue
@@ -278,19 +302,34 @@ class KiroHttpClient:
                         continue
                     return response
                 
-                # 429 - rate limit, wait and retry
+                # 429 - only a throttle is waited out; an account's own limit, a spent
+                # allowance or a suspension goes back for the caller to try another account
                 if response.status_code == 429:
                     last_response = response  # Сохраняем для возврата после exhaustion
-                    delay = BASE_RETRY_DELAY * (2 ** attempt)
-                    logger.warning(f"Received 429, waiting {delay}s (attempt {attempt + 1}/{max_retries})")
+                    body = await self._read_error_body(response, stream)
+                    if not is_throttle(body):
+                        logger.warning(f"Received 429 that waiting won't clear: {body[:200]}")
+                        return response
+                    delay = self._retry_delay(response, body, attempt)
+                    if delay is None:
+                        logger.warning(f"Received 429 asking to wait longer than {BACKOFF_MAX_SECONDS:.0f}s; returning it")
+                        return response
+                    logger.warning(f"Received 429, waiting {delay:.1f}s (attempt {attempt + 1}/{max_retries})")
                     await asyncio.sleep(delay)
                     continue
                 
-                # 5xx - server error, wait and retry
+                # 5xx - Kiro also answers requests it can never take (TOOL_USE_RESULT_MISMATCH,
+                # TOOL_SCHEMA_INVALID) with a 5xx, so only a brief outage is retried
                 if 500 <= response.status_code < 600:
                     last_response = response  # Сохраняем для возврата после exhaustion
-                    delay = BASE_RETRY_DELAY * (2 ** attempt)
-                    logger.warning(f"Received {response.status_code}, waiting {delay}s (attempt {attempt + 1}/{max_retries})")
+                    body = await self._read_error_body(response, stream)
+                    if not is_brief_server_error(response.status_code, body):
+                        logger.warning(f"Received {response.status_code} that a retry won't change: {body[:200]}")
+                        return response
+                    delay = self._retry_delay(response, body, attempt)
+                    if delay is None:
+                        return response
+                    logger.warning(f"Received {response.status_code}, waiting {delay:.1f}s (attempt {attempt + 1}/{max_retries})")
                     await asyncio.sleep(delay)
                     continue
                 

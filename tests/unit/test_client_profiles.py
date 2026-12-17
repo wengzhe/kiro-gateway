@@ -475,3 +475,15 @@ class TestListAvailableProfilesWireFormat:
         headers = profile.build_headers("tok", FP, LAP, is_sso_oidc=True)
         assert headers["x-amz-target"] == target
         assert headers["Authorization"] == "Bearer tok"
+
+
+def test_build_headers_names_the_attempt():
+    """
+    What it does: Builds headers for the third try of a call.
+    Goal: amz-sdk-request says attempt=3, as the AWS SDK says it on a retry.
+    """
+    from kiro.client_profiles import PROFILES, ClientProfileName, KiroOperation
+    headers = PROFILES[ClientProfileName.CLI].build_headers(
+        "token", "fingerprint", KiroOperation.GENERATE_ASSISTANT_RESPONSE, attempt=3
+    )
+    assert headers["amz-sdk-request"] == "attempt=3; max=3"

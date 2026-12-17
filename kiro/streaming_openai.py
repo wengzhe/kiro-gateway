@@ -127,6 +127,7 @@ async def stream_kiro_to_openai_internal(
     streaming_error_occurred = False
     tool_calls_from_stream = []
     refusal: Optional[dict] = None
+    output_cut = False
     
     try:
         # Use streaming_core.parse_kiro_stream for unified event parsing
@@ -272,6 +273,9 @@ async def stream_kiro_to_openai_internal(
             
             elif event.type == "refusal":
                 refusal = event.refusal or {}
+            
+            elif event.type == "output_cut":
+                output_cut = True
         
         # Track completion signals for truncation detection
         received_usage = metering_data is not None
@@ -323,7 +327,7 @@ async def stream_kiro_to_openai_internal(
         # Determine finish_reason (a content-filter refusal has highest priority)
         if refusal is not None:
             finish_reason = "content_filter"
-        elif content_was_truncated:
+        elif content_was_truncated or output_cut:
             finish_reason = "length"
         elif all_tool_calls:
             finish_reason = "tool_calls"

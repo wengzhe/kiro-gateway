@@ -20,6 +20,7 @@ from dataclasses import asdict
 
 from kiro.streaming_core import (
     KiroEvent,
+    KiroStreamError,
     StreamResult,
     FirstTokenTimeoutError,
     parse_kiro_stream,
@@ -691,6 +692,53 @@ class TestProcessChunk:
         assert len(events) == 1
         assert events[0].type == "thinking"
         assert events[0].thinking_content == "Weighing the options"
+
+    @pytest.mark.asyncio
+    async def test_output_cut_event_passes_through(self, mock_parser):
+        """
+        What it does: Processes Kiro's output-limit cut.
+        Goal: it reaches the formatters as output_cut, so they report max_tokens / length.
+        """
+        mock_parser.feed.return_value = [{"type": "output_cut", "data": "Response exceeded max length"}]
+        events = [e async for e in _process_chunk(mock_parser, b'chunk', None)]
+        assert [e.type for e in events] == ["output_cut"]
+
+    @pytest.mark.asyncio
+    async def test_max_tokens_stop_reason_is_an_output_cut(self, mock_parser):
+        """
+        What it does: Processes Kiro's MAX_TOKENS stop reason.
+        Goal: a reply cut at the output limit ends as max_tokens even when it has no text.
+        """
+        mock_parser.feed.return_value = [{"type": "stop_reason", "data": {"stop_reason": "MAX_TOKENS", "refusal": None}}]
+        events = [e async for e in _process_chunk(mock_parser, b'chunk', None)]
+        assert [e.type for e in events] == ["output_cut"]
+
+    @pytest.mark.asyncio
+    async def test_stream_error_raises(self, mock_parser):
+        """
+        What it does: Processes an error Kiro sent in the stream.
+        Goal: it fails the response with Kiro's words instead of ending it as an empty success.
+        """
+        mock_parser.feed.return_value = [{"type": "stream_error", "data": {
+            "kind": "ThrottlingException", "message": "Rate exceeded", "reason": "USER_REQUEST_RATE_EXCEEDED"}}]
+        with pytest.raises(KiroStreamError) as exc_info:
+            async for _ in _process_chunk(mock_parser, b'chunk', None):
+                pass
+        assert "rate limited" in str(exc_info.value)
+        assert "USER_REQUEST_RATE_EXCEEDED" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_context_window_exceeded_before_output_raises(self, mock_parser):
+        """
+        What it does: Processes MODEL_CONTEXT_WINDOW_EXCEEDED before any output.
+        Goal: the client hears the conversation doesn't fit instead of getting an empty reply.
+        """
+        mock_parser.feed.return_value = [{"type": "stop_reason", "data": {
+            "stop_reason": "MODEL_CONTEXT_WINDOW_EXCEEDED", "refusal": None}}]
+        with pytest.raises(KiroStreamError) as exc_info:
+            async for _ in _process_chunk(mock_parser, b'chunk', None):
+                pass
+        assert "context limit" in str(exc_info.value).lower()
 
 
 # ==================================================================================================

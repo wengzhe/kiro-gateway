@@ -280,6 +280,7 @@ class ClientProfile:
         fingerprint: str,
         operation: KiroOperation,
         is_sso_oidc: bool = False,
+        attempt: int = 1,
     ) -> Dict[str, str]:
         """
         Build all request headers for an operation.
@@ -289,6 +290,7 @@ class ClientProfile:
             fingerprint: Machine fingerprint
             operation: Kiro operation
             is_sso_oidc: Whether the token is an AWS SSO OIDC token (adds IDE TokenType)
+            attempt: 1-based try of this call, said in amz-sdk-request as the AWS SDK says it
 
         Returns:
             Header dict (a fresh dict; callers may mutate it)
@@ -300,7 +302,7 @@ class ClientProfile:
             "Authorization": f"Bearer {token}",
         }
         headers.update(self.user_agents(operation, fingerprint))
-        headers["amz-sdk-request"] = f"attempt=1; max={spec.sdk_max_attempts}"
+        headers["amz-sdk-request"] = f"attempt={attempt}; max={spec.sdk_max_attempts}"
         headers["amz-sdk-invocation-id"] = str(uuid.uuid4())
         if self.name == ClientProfileName.CLI:
             headers["x-amzn-codewhisperer-optout"] = OPTOUT_HEADER_VALUE

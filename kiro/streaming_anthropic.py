@@ -203,6 +203,7 @@ async def stream_kiro_to_anthropic(
     truncated_tools: List[Dict[str, Any]] = []
     
     refusal: Optional[Dict[str, Any]] = None
+    output_cut = False
     
     try:
         # Send message_start event
@@ -528,6 +529,8 @@ async def stream_kiro_to_anthropic(
                 logger.info(f"[Credits] {model}: {event.usage}")
             elif event.type == "refusal":
                 refusal = event.refusal or {}
+            elif event.type == "output_cut":
+                output_cut = True
         
         # Track completion signals for truncation detection
         stream_completed_normally = context_usage_percentage is not None
@@ -664,7 +667,7 @@ async def stream_kiro_to_anthropic(
         # Determine stop reason (a content-filter refusal has highest priority)
         if refusal is not None:
             stop_reason = "refusal"
-        elif content_was_truncated:
+        elif content_was_truncated or output_cut:
             stop_reason = "max_tokens"
         elif tool_blocks:
             stop_reason = "tool_use"
@@ -869,7 +872,7 @@ async def collect_anthropic_response(
     # Determine stop reason (a content-filter refusal has highest priority)
     if result.refusal is not None:
         stop_reason = "refusal"
-    elif content_was_truncated:
+    elif content_was_truncated or result.output_cut:
         stop_reason = "max_tokens"
     elif result.tool_calls:
         stop_reason = "tool_use"

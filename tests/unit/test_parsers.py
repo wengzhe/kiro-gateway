@@ -1412,3 +1412,81 @@ class TestAwsEventStreamParserReasoning:
         events = aws_event_parser.feed(chunk)
         print(f"Result: {events}")
         assert events == [{"type": "stop_reason", "data": {"stop_reason": "END_TURN", "refusal": None}}]
+
+
+def _frame(headers: dict, payload: dict) -> bytes:
+    """One AWS event-stream message as Kiro sends it: prelude, string headers, JSON payload, CRCs."""
+    import json
+    import struct
+    import zlib
+    header_bytes = b""
+    for name, value in headers.items():
+        name_bytes, value_bytes = name.encode(), value.encode()
+        header_bytes += bytes([len(name_bytes)]) + name_bytes + b"\x07" + struct.pack(">H", len(value_bytes)) + value_bytes
+    payload_bytes = json.dumps(payload).encode()
+    total = 12 + len(header_bytes) + len(payload_bytes) + 4
+    prelude = struct.pack(">II", total, len(header_bytes))
+    prelude += struct.pack(">I", zlib.crc32(prelude) & 0xFFFFFFFF)
+    message = prelude + header_bytes + payload_bytes
+    return message + struct.pack(">I", zlib.crc32(message) & 0xFFFFFFFF)
+
+
+def _event(event_type: str, payload: dict) -> bytes:
+    return _frame({":event-type": event_type, ":content-type": "application/json", ":message-type": "event"}, payload)
+
+
+def _exception(exception_type: str, payload: dict) -> bytes:
+    return _frame({":exception-type": exception_type, ":content-type": "application/json", ":message-type": "exception"}, payload)
+
+
+class TestAwsEventStreamParserErrorFrames:
+    """Tests for errors Kiro sends inside the stream, read from the frame headers."""
+
+    def test_content_length_exceeded_is_an_output_cut(self, aws_event_parser):
+        """
+        What it does: Parses Kiro stopping a reply at its output limit, followed by metering.
+        Goal: it is reported as a cut (max_tokens), and the stream is read on.
+        """
+        stream = (_event("assistantResponseEvent", {"content": "partial"})
+                  + _exception("ContentLengthExceededException", {"message": "Response exceeded max length"})
+                  + _event("meteringEvent", {"unit": "credit", "unitPlural": "credits", "usage": 0.1}))
+        events = aws_event_parser.feed(stream)
+        assert [e["type"] for e in events] == ["content", "output_cut", "usage"]
+
+    def test_exception_frame_becomes_stream_error(self, aws_event_parser):
+        """
+        What it does: Parses a throttling exception Kiro sends after part of the reply.
+        Goal: the failure reaches the gateway with its kind and reason instead of being dropped.
+        """
+        stream = (_event("assistantResponseEvent", {"content": "x"})
+                  + _exception("ThrottlingException", {"message": "Rate exceeded", "reason": "USER_REQUEST_RATE_EXCEEDED"}))
+        events = aws_event_parser.feed(stream)
+        assert events[-1] == {"type": "stream_error", "data": {
+            "kind": "ThrottlingException", "message": "Rate exceeded", "reason": "USER_REQUEST_RATE_EXCEEDED"}}
+
+    def test_error_event_type_becomes_stream_error(self, aws_event_parser):
+        """
+        What it does: Parses an ordinary event frame whose event type names a failure.
+        Goal: internalServerException is caught even when sent as an event, not an exception.
+        """
+        events = aws_event_parser.feed(_event("internalServerException", {"message": "Something broke"}))
+        assert events == [{"type": "stream_error", "data": {
+            "kind": "internalServerException", "message": "Something broke", "reason": None}}]
+
+    def test_frames_split_across_chunks(self, aws_event_parser):
+        """
+        What it does: Feeds an exception frame in two pieces.
+        Goal: the frame's headers are still read once its payload is complete.
+        """
+        frame = _exception("ValidationException", {"message": "Invalid input"})
+        events = aws_event_parser.feed(frame[:20]) + aws_event_parser.feed(frame[20:])
+        assert events[0]["type"] == "stream_error"
+        assert events[0]["data"]["kind"] == "ValidationException"
+
+    def test_metering_event_is_parsed(self, aws_event_parser):
+        """
+        What it does: Parses meteringEvent in the shape Kiro sends today ("unit" first).
+        Goal: credits reach the usage event instead of being dropped.
+        """
+        events = aws_event_parser.feed(_event("meteringEvent", {"unit": "credit", "unitPlural": "credits", "usage": 0.25}))
+        assert events == [{"type": "usage", "data": 0.25}]

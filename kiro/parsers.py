@@ -36,6 +36,28 @@ from loguru import logger
 from kiro.utils import generate_tool_call_id
 
 
+STREAM_ERROR_EVENT_TYPES = frozenset({
+    "error", "throttlingError", "validationError", "serviceUnavailableError", "internalServerException",
+})
+
+# A frame's string headers as they appear in the decoded buffer: name, type 7, 2-byte length, value
+_FRAME_HEADER = re.compile(r":(exception-type|message-type|event-type)\x07[\s\S]{2}([A-Za-z]+)")
+
+
+def _frame_error_kind(frame_head: str) -> Optional[str]:
+    """The error a frame's headers announce (the last frame's in frame_head), or None."""
+    headers: Dict[str, str] = {}
+    for name, value in _FRAME_HEADER.findall(frame_head):
+        headers[name] = value
+    if headers.get("exception-type"):
+        return headers["exception-type"]
+    if headers.get("message-type") in ("exception", "error"):
+        return headers.get("event-type") or headers["message-type"]
+    if headers.get("event-type") in STREAM_ERROR_EVENT_TYPES:
+        return headers["event-type"]
+    return None
+
+
 def find_matching_brace(text: str, start_pos: int) -> int:
     """
     Finds the position of the closing brace considering nesting and strings.
@@ -246,11 +268,14 @@ class AwsEventStreamParser:
         ('{"stop":', 'tool_stop'),
         ('{"followupPrompt":', 'followup'),
         ('{"usage":', 'usage'),
+        ('{"unit":', 'usage'),
         ('{"contextUsagePercentage":', 'context_usage'),
         ('{"stopReason":', 'stop_reason'),
         ('{"stopDetails":', 'stop_reason'),
         ('{"text":', 'reasoning'),
         ('{"redactedContent":', 'reasoning'),
+        ('{"message":', 'exception'),
+        ('{"Message":', 'exception'),
     ]
     
     def __init__(self):
@@ -298,11 +323,15 @@ class AwsEventStreamParser:
                 break
             
             json_str = self.buffer[earliest_pos:json_end + 1]
+            frame_head = self.buffer[:earliest_pos]
             self.buffer = self.buffer[json_end + 1:]
             
             try:
                 data = json.loads(json_str)
-                event = self._process_event(data, earliest_type)
+                if earliest_type == 'exception':
+                    event = self._process_exception_event(data, _frame_error_kind(frame_head))
+                else:
+                    event = self._process_event(data, earliest_type)
                 if event:
                     events.append(event)
             except json.JSONDecodeError:
@@ -341,6 +370,22 @@ class AwsEventStreamParser:
             return {"type": "reasoning", "data": text} if text else None
         
         return None
+    
+    def _process_exception_event(self, data: dict, kind: Optional[str]) -> Optional[Dict[str, Any]]:
+        """
+        Processes an error Kiro sends inside the stream instead of as an HTTP status.
+
+        ContentLengthExceededException is Kiro stopping the reply at its output
+        limit: the stream goes on with its metering, so it is a cut, not a failure.
+        A {"message": ...} frame that isn't an exception or error frame is ignored.
+        """
+        if not kind:
+            return None
+        message = data.get('message') or data.get('Message') or kind
+        if kind == 'ContentLengthExceededException':
+            return {"type": "output_cut", "data": message}
+        reason = data.get('reason') if isinstance(data.get('reason'), str) else None
+        return {"type": "stream_error", "data": {"kind": kind, "message": message, "reason": reason}}
     
     def _process_content_event(self, data: dict) -> Optional[Dict[str, Any]]:
         """Processes content event."""
